@@ -1,0 +1,39 @@
+name: Platform page sweeps
+on:
+  push:
+    branches: [verify/platform-sweeps-20261207]
+permissions:
+  contents: read
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 211592
+            sha: '2e49ba009f3e50f4cde68fa394df4f3918f0f2a5'
+          - pr: 211890
+            sha: 'ec98c2231900c04d5a30a09caa448e99356f4750'
+          - pr: 212823
+            sha: 'ede3e7315b40dd8bb45e25867b9b4e2862db0c55'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Type check and build (Cloudflare Workers, vinext)
+        id: build
+        run: node scripts/build_statements.mjs && node scripts/build_data.mjs && npx tsc --noEmit && npx vite build
+      - name: Start the Worker locally and load the catalogue into its D1 (desk offline in CI)
+        run: |
+          (npx vite preview --port 3123 > preview.log 2>&1 &)
+          for i in $(seq 1 60); do curl -s -o /dev/null localhost:3123/cdn-cgi/local/explorer/api/d1/database && break; sleep 1; done
+          node scripts/seed_d1.mjs --local http://localhost:3123
+          node scripts/seed_d1.mjs --local http://localhost:3123 --part mo
+      - run: BASE=http://localhost:3123 node tests/sweep.mjs 2000
