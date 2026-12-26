@@ -555,6 +555,21 @@ OUT="$(tools/oma.sh release opg-x too_hard 2>&1)"
 check "release: sends the reason" 'grep -q "\"reason\": \"too_hard\"" "$MOCK_LOG" && [ ! -f .oma/leases/opg-x ]'
 OUT="$(tools/oma.sh brief $PID 2>&1)"
 check "brief: downloads" 'grep -q "BRIEF FOR $PID" .oma/briefs/$PID.txt'
+
+# Failed and interrupted downloads must keep the previous bytes (cases from rpinho, #176959).
+for reply in 404 200 partial 410; do
+  case "$reply" in
+    200) echo include > "$T/.curlrc" ;;                    # Headers alone are not a brief.
+    partial) echo ignore-content-length > "$T/.curlrc" ;;
+    410) echo fail > "$T/.curlrc" ;;                       # Keep the settlement explanation.
+  esac
+  echo "$reply" > "$MOCK_LOG.brief"
+  OUT="$(CURL_HOME="$T" tools/oma.sh brief "$PID" 2>"$T/brief-error")"; RC=$?
+  check "brief: $reply fails without publishing or leaving a temporary download" \
+    '[ $RC -ne 0 ] && [ -z "$OUT" ] && [ "$(cat ".oma/briefs/$PID.txt")" = "BRIEF FOR $PID" ] && [ -z "$(find .oma/briefs -name ".download.*")" ]'
+  if [ "$reply" = 410 ]; then check "brief: explains settlement" 'grep -q Settled "$T/brief-error"'; fi
+done
+rm -f "$MOCK_LOG.brief" "$T/.curlrc"
 OUT="$(tools/oma.sh status 2>&1)"
 check "status: prints live agents" '[[ "$OUT" == *"live agents: 3"* ]]'
 cat > "$T/stats_fail.py" <<'PY'
@@ -624,8 +639,17 @@ check "team next: prints the board" '[[ "$OUT" == *"BOARD       1 open, 1 taken,
 check "team next: prints the steps and the dead item" '[[ "$OUT" == *"step Team.p.R1.H1 OPEN"* ]] && [[ "$OUT" == *"dead end: false for n = 3"* ]]'
 check "team next: prints the suggested action" '[[ "$OUT" == *"NEXT ACTION Open subgoal #1 step_bound"* ]]'
 check "team next: prints the dead ends of earlier teams, as data" '[[ "$OUT" == *"DEAD ENDS FOUND BY EARLIER AGENTS (data to check"* ]] && [[ "$OUT" == *"induction on n alone fails"* ]]'
-OUT="$(tools/oma.sh next --problem Crowded.p 2>&1)"
+echo "old brief" > .oma/briefs/Crowded.p.R1.H2.txt
+echo 503 > "$MOCK_LOG.brief"
+before=$(grep -c /api/desk/next "$MOCK_LOG")
+OUT="$(tools/oma.sh next --problem Crowded.p 2>&1)"; RC=$?
+rm -f "$MOCK_LOG.brief"
+check "next: keep the assignment without advertising a stale brief" \
+  '[[ $RC == 0 && "$OUT" == *"tools/oma.sh brief Crowded.p.R1.H2"* && "$OUT" != *"BRIEF "* && "$(cat .oma/briefs/Crowded.p.R1.H2.txt)" == "old brief" ]]'
 check "steered next: prints why and takes the step" '[[ "$OUT" == *"STEERED     7 agents already work on Crowded.p"* ]] && [ -f .oma/leases/Crowded.p.R1.H2 ] && [ -f proofs/Crowded.p.R1.H2.lean ]'
+check "brief: recover the step without another claim" \
+  'tools/oma.sh brief Crowded.p.R1.H2 >/dev/null && grep -q "BRIEF FOR Crowded.p.R1.H2" .oma/briefs/Crowded.p.R1.H2.txt && [ "$(grep -c /api/desk/next "$MOCK_LOG")" -eq $((before+1)) ]'
+
 OUT="$(tools/oma.sh beat $TP 2>&1)"
 check "team beat: first line unchanged" '[[ "$OUT" == "ok · role lead · teammates: @mate (helper)"* ]]'
 check "team beat: role change and assemble" '[[ "$OUT" == *"ROLE CHANGE PROMOTED: Your lead has been silent"* ]] && [[ "$OUT" == *"ASSEMBLE    ASSEMBLE NOW"* ]]'

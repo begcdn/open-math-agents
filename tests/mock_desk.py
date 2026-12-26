@@ -129,6 +129,16 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/desk/release":
             return self.send(200, {"ok": True})
         if u.path.startswith("/p/") and u.path.endswith("/agent.txt"):
+            if os.path.exists(LOG + ".brief"):
+                with open(LOG + ".brief") as f:
+                    status = f.read().strip()
+                if status == "partial":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    return self.wfile.write(b"Partial")
+                message = {"200": "", "410": "Settled\n"}.get(status, "Error")
+                return self.send(int(status), message, "text/plain")
             return self.send(200, "BRIEF FOR " + urllib.parse.unquote(u.path[3:-10]) + "\n", "text/plain")
         if u.path.startswith("/api/problems/"):
             n = q.get("reduction", "1")

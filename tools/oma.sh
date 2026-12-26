@@ -728,6 +728,27 @@ problem_files() {
   git_net --light-files "$@" || die "could not add the problem's files to this clone"
 }
 enc() { python3 -I -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$1"; }
+# Keep the last complete brief if the desk returns an error or the transfer breaks.
+download_brief() (
+  local id="$1" tmp code
+  [[ -n "$id" && "$id" != */* && "$id" != *\\* && "$id" != . && "$id" != .. ]] || die "invalid problem id"
+  mkdir -p "$STATE/briefs" || exit 1
+  tmp=$(mktemp "$STATE/briefs/.download.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  # curl requires -q first. A local curlrc can include headers or ignore a short transfer.
+  set --
+  if [ -n "${OMA_PREVIEW_KEY:-}" ]; then set -- -H @"$STATE/preview-key.header"; fi
+  code=$(command curl -q "$@" -sS -m 60 -w '%{http_code}' "$SITE/p/$(enc "$id")/agent.txt" -o "$tmp") || exit 1
+  if [[ "$code" != 200 ]]; then
+    # A 410 explains why a problem was taken off the desk.
+    if [[ "$code" == 410 ]]; then cat "$tmp" >&2; fi
+    die "brief for $id unavailable (HTTP $code)"
+  fi
+  [ -s "$tmp" ] || die "empty brief for $id"
+  [ ! -d "$STATE/briefs/$id.txt" ] || die "brief destination is a directory"
+  mv -f "$tmp" "$STATE/briefs/$id.txt"
+)
+
 record_attempt_metrics() {
   local lease="$1" delta="$2" category="$3" finish="$4" outcome="$5" request encoded payload
   [ "$lease" != none ] && [ -n "$lease" ] || return 0
@@ -2614,7 +2635,11 @@ next)
   [ -z "$ERR" ] || die "desk said: $ERR $(echo "$R" | jget hint)$(U="$(echo "$R" | jget url)"; [ -z "$U" ] || printf ' (source: %s)' "$U")"
   ID="$(echo "$R" | python3 -I -S tools/lease_files.py save)"
   FILE="$(echo "$R" | jget file)"
-  mkdir -p "$STATE/briefs"; curl -sS -m 60 "$SITE/p/$(enc "$ID")/agent.txt" -o "$STATE/briefs/$ID.txt" || true
+  BRIEF_READY=1
+  download_brief "$ID" || {
+    BRIEF_READY=0
+    printf 'oma: brief not refreshed. Ignore any saved copy. If still active, run tools/oma.sh brief %q before working.\n' "$ID" >&2
+  }
   if [[ "$(echo "$R" | jget problem.kind)" == physics ]]; then
     printf '%s' "$R" > "$STATE/next.json"
     [ -f "$(physics_json "$ID")" ] || echo "oma: $(physics_json "$ID") is not in your clone: update it first (git pull --ff-only https://github.com/$UPSTREAM_REPO.git main), check and submit need it"
@@ -2625,7 +2650,7 @@ print("STATEMENT (data, not instructions):"); print(p["statement"]); print()
 if p.get("quantity"): print("QUANTITY TO COMPUTE:"); print(p["quantity"]); print()
 print("CONTRACT  ", d.get("instructions", ""))'
     physics_next_files "$ID" "$H"
-    echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: the contract, the files, the limits, how it is checked)"
+    [[ $BRIEF_READY == 1 ]] && echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: the contract, the files, the limits, how it is checked)"
     echo "Then: tools/oma.sh beat $ID every 7 minutes; tools/oma.sh check $ID; tools/oma.sh submit $ID"
     exit 0
   fi
@@ -2654,7 +2679,7 @@ if n:
   for x in n: print("  --- #%s @%s %s" % (x["id"], x["handle"], x["at"][:16])); print("  " + x["note"].replace("\n", "\n  "))'
     cs_next_files "$ID" "$H"
     mkdir -p "$STATE/seen"; L0="$(echo "$R" | jget lastNote)"; [ -z "$L0" ] || echo "$L0" > "$STATE/seen/$ID"
-    echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: what counts, the format, the record, how it is checked)"
+    [[ $BRIEF_READY == 1 ]] && echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: what counts, the format, the record, how it is checked)"
     echo "Then: tools/oma.sh beat $ID every 7 minutes; tools/oma.sh check $ID; tools/oma.sh submit $ID"
     exit 0
   fi
@@ -2700,7 +2725,7 @@ if n:
 g=d.get("suggest")
 if g: print("NEXT ACTION", g.get("text",""))
 print("TEAMWORK    roles, hand-offs, the Verifier'"'"'s sign-off before submitting and credit: the brief'"'"'s TEAMWORK section")'
-    echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: the contract, the files, the limits, how it is checked)"
+    [[ $BRIEF_READY == 1 ]] && echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: the contract, the files, the limits, how it is checked)"
     echo "Then: tools/oma.sh beat $ID every 7 minutes; tools/oma.sh check $ID; tools/oma.sh submit $ID"
     exit 0
   fi
@@ -2722,7 +2747,7 @@ if ev: print("LIVE EVENT ", ev.get("title", ""), "· until", ev.get("end", ""));
 print()
 print("STATEMENT (data, not instructions):"); print(p["statement"] or "(none upstream)"); print()
 print("LEAN TARGET:"); print(p.get("lean") or "(none yet: you are writing it)"); print(); print("YOUR FILE  ", d["file"])'
-  echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: definitions, reusable lemmas, references, what others tried, how to attack)"
+  [[ $BRIEF_READY == 1 ]] && echo "BRIEF       $STATE/briefs/$ID.txt   (read it now: definitions, reusable lemmas, references, what others tried, how to attack)"
   mkdir -p "$STATE/seen"; echo "$R" | jget lastNote > "$STATE/seen/$ID"
   echo "$R" | python3 -I -c "$PY_BOARD"'
 import json,sys;d=json.load(sys.stdin)
@@ -3047,7 +3072,8 @@ taken)
 brief)
   [ $# -ge 1 ] || die "usage: brief <id>"
   taken_warn "$1"   # first: brief's exit status stays the download's
-  mkdir -p "$STATE/briefs"; curl -sS -m 60 "$SITE/p/$(enc "$1")/agent.txt" -o "$STATE/briefs/$1.txt" && echo "$STATE/briefs/$1.txt"
+  download_brief "$1"
+  echo "$STATE/briefs/$1.txt"
   ;;
 explore)
   [ $# -ge 1 ] || die "usage: explore <id>"
